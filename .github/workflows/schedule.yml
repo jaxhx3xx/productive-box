@@ -11,8 +11,107 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Update gist
-        uses: maxam2017/productive-box@master
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           GIST_ID: cd5acb2c5303a3ac270fa4f03b2569da
           TIMEZONE: Asia/Seoul
+        with:
+          github-token: ${{ secrets.GH_TOKEN }}
+          script: |
+            const tz = process.env.TIMEZONE;
+            const { viewer } = await github.graphql(`query { viewer { login id } }`);
+
+            // 1) 커밋한 레포 모으기: 최근 기여 레포 + 내 소유/협업/조직 레포 (포크 제외)
+            const repos = new Map();
+            const fields = [
+              'repositoriesContributedTo(first: 100, after: $cursor, includeUserRepositories: true, contributionTypes: [COMMIT])',
+              'repositories(first: 100, after: $cursor, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER])',
+            ];
+            for (const field of fields) {
+              let cursor = null;
+              do {
+                const res = await github.graphql(
+                  `query($login: String!, $cursor: String) { user(login: $login) { list: ${field} {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { nameWithOwner name owner { login } isFork }
+                  } } }`,
+                  { login: viewer.login, cursor }
+                );
+                for (const repo of res.user.list.nodes) {
+                  if (repo && !repo.isFork) repos.set(repo.nameWithOwner, repo);
+                }
+                const page = res.user.list.pageInfo;
+                cursor = page.hasNextPage ? page.endCursor : null;
+              } while (cursor);
+            }
+
+            // 2) 각 레포의 기본 브랜치(main/master 상관없이)에서 내 커밋을 100개 제한 없이 전부 세기
+            const hourOf = (date) => Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: tz }).format(new Date(date)));
+            let morning = 0, daytime = 0, evening = 0, night = 0;
+            for (const repo of repos.values()) {
+              let cursor = null;
+              do {
+                const res = await github.graphql(
+                  `query($owner: String!, $name: String!, $id: ID!, $cursor: String) {
+                    repository(owner: $owner, name: $name) { defaultBranchRef { target { ... on Commit {
+                      history(first: 100, after: $cursor, author: { id: $id }) {
+                        pageInfo { hasNextPage endCursor }
+                        nodes { committedDate }
+                      }
+                    } } } }
+                  }`,
+                  { owner: repo.owner.login, name: repo.name, id: viewer.id, cursor }
+                ).catch((e) => { core.warning(`${repo.nameWithOwner}: ${e.message}`); return null; });
+                const history = res?.repository?.defaultBranchRef?.target?.history;
+                if (!history) break;
+                for (const { committedDate } of history.nodes) {
+                  const hour = hourOf(committedDate);
+                  if (hour >= 6 && hour < 12) morning++;
+                  else if (hour >= 12 && hour < 18) daytime++;
+                  else if (hour >= 18) evening++;
+                  else night++;
+                }
+                cursor = history.pageInfo.hasNextPage ? history.pageInfo.endCursor : null;
+              } while (cursor);
+            }
+
+            const sum = morning + daytime + evening + night;
+            core.info(`레포 ${repos.size}개에서 커밋 ${sum}개를 셌어요`);
+            if (!sum) { core.setFailed('커밋을 하나도 찾지 못했어요'); return; }
+
+            // 3) 원래 productive-box와 같은 형식으로 막대그래프 만들기
+            const bar = (percent, size) => {
+              const syms = '░▏▎▍▌▋▊▉█';
+              const frac = Math.floor((size * 8 * percent) / 100);
+              const full = Math.floor(frac / 8);
+              if (full >= size) return syms[8].repeat(size);
+              return (syms[8].repeat(full) + syms[frac % 8]).padEnd(size, syms[0]);
+            };
+            const lines = [
+              { label: '🌞 Morning', commits: morning },
+              { label: '🌆 Daytime', commits: daytime },
+              { label: '🌃 Evening', commits: evening },
+              { label: '🌙 Night', commits: night },
+            ].map(({ label, commits }) => {
+              const percent = (commits / sum) * 100;
+              return [
+                label.padEnd(10),
+                `${commits.toString().padStart(5)} commits`.padEnd(14),
+                bar(percent, 21),
+                percent.toFixed(1).padStart(5) + '%',
+              ].join(' ');
+            });
+
+            // 4) gist 업데이트
+            const gist_id = process.env.GIST_ID;
+            const gist = await github.rest.gists.get({ gist_id });
+            const filename = Object.keys(gist.data.files)[0];
+            await github.rest.gists.update({
+              gist_id,
+              files: {
+                [filename]: {
+                  filename: (morning + daytime) > (evening + night) ? "I'm an early 🐤" : "I'm a night 🦉",
+                  content: lines.join('\n'),
+                },
+              },
+            });
